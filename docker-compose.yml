@@ -1,0 +1,13 @@
+version: "3.9"
+
+services:
+  hospital-rl-api:
+    build: .
+    container_name: hospital_rl_api
+    ports:
+      - "8000:8000"        # host:container
+    volumes:
+      - ./models:/app/models    # mount models folder so container sees trained weights
+    environment:
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped

@@ -1,0 +1,16 @@
+environment:
+  icu_beds: 10
+  general_beds: 30
+  max_wait: 20
+
+agent:
+  learning_rate: 0.1
+  gamma: 0.95
+  epsilon: 1.0
+  epsilon_min: 0.01
+  epsilon_decay: 0.995
+
+training:
+  episodes: 500
+  log_interval: 50      # log to MLflow every N episodes
+  model_save_path: "models/q_agent.pkl"
