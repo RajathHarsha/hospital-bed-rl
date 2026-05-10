@@ -1,114 +1,216 @@
+"""
+train.py
+--------
+Training script for the Q-Learning Hospital Bed Allocation agent.
+
+Run from project root:
+    python training/train.py
+
+After training completes, retrain flag is no longer needed — the model
+is saved to models/q_agent.pkl and loaded by the FastAPI backend.
+"""
+
 import sys
 import os
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-import yaml
 import numpy as np
-import mlflow
-import mlflow.sklearn
-import dagshub
 
-from environment.hospital_env import HospitalEnv
+# Allow imports from project root
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from environment.hospital_env import HospitalBedEnv
 from agent.q_agent import QAgent
 
-# ── Load parameters ──────────────────────────────────────────────────────────
-with open("params.yaml", "r") as f:
-    params = yaml.safe_load(f)
+# ── Try to import MLflow (optional — training works without it) ────────────
+try:
+    import mlflow
+    import mlflow.sklearn
+    MLFLOW_AVAILABLE = True
+except ImportError:
+    MLFLOW_AVAILABLE = False
+    print("[INFO] MLflow not available — training without experiment tracking")
 
-env_params   = params["environment"]
-agent_params = params["agent"]
-train_params = params["training"]
 
-# ── DagsHub + MLflow setup ───────────────────────────────────────────────────
-# Replace YOUR_USERNAME and YOUR_REPO_NAME with your actual DagsHub values
-dagshub.init(
-    repo_owner="RajathHarsha",
-    repo_name="hospital-bed-rl",
-    mlflow=True
-)
+# ── Hyperparameters ────────────────────────────────────────────────────────
+CONFIG = {
+    # Environment
+    "n_icu_beds": 10,
+    "n_general_beds": 20,
+    "max_queue": 10,
+    "max_steps_per_episode": 200,
 
-# After dagshub.init(), MLflow automatically points to your DagsHub server.
-# You can also set experiment name to organise runs in the UI.
-mlflow.set_experiment("HospitalBedRL")
+    # Training
+    "n_episodes": 2000,
+    "eval_every": 200,       # evaluate and print every N episodes
+    "save_every": 500,
 
-# ── Training loop ────────────────────────────────────────────────────────────
+    # Agent
+    "alpha": 0.15,           # higher LR for faster convergence on small table
+    "gamma": 0.95,
+    "epsilon_start": 1.0,
+    "epsilon_min": 0.05,
+    "epsilon_decay": 0.997,  # slow enough to explore well, fast enough to converge
+    "optimistic_init": 2.0,  # strong optimism forces action diversity early
+
+    # MLflow
+    "experiment_name": "hospital-bed-q-learning",
+    "run_name": "q_agent_v1",
+}
+
+
+def evaluate_agent(agent: QAgent, env: HospitalBedEnv, n_eval: int = 20) -> dict:
+    """Run n_eval episodes with deterministic (greedy) agent. Return stats."""
+    rewards = []
+    action_counts = [0, 0, 0]   # REJECT, ICU, GENERAL
+
+    for _ in range(n_eval):
+        obs, _ = env.reset()
+        ep_reward = 0.0
+        done = False
+        while not done:
+            action = agent.select_action(obs, deterministic=True)
+            action_counts[action] += 1
+            obs, reward, terminated, truncated, _ = env.step(action)
+            ep_reward += reward
+            done = terminated or truncated
+        rewards.append(ep_reward)
+
+    total_actions = max(sum(action_counts), 1)
+    return {
+        "mean_reward": float(np.mean(rewards)),
+        "std_reward": float(np.std(rewards)),
+        "reject_pct": action_counts[0] / total_actions * 100,
+        "icu_pct": action_counts[1] / total_actions * 100,
+        "general_pct": action_counts[2] / total_actions * 100,
+        "states_visited": len(agent.q_table),
+    }
+
+
 def train():
-    env = HospitalEnv(
-        icu_beds=env_params["icu_beds"],
-        general_beds=env_params["general_beds"],
-        max_wait=env_params["max_wait"]
+    print("=" * 60)
+    print("  Hospital Bed Allocation — Q-Learning Training")
+    print("=" * 60)
+
+    # ── Environment & Agent ────────────────────────────────────────────────
+    env = HospitalBedEnv(
+        n_icu_beds=CONFIG["n_icu_beds"],
+        n_general_beds=CONFIG["n_general_beds"],
+        max_queue=CONFIG["max_queue"],
+        max_steps=CONFIG["max_steps_per_episode"],
     )
 
     agent = QAgent(
-        action_size=env.action_space.n,
-        learning_rate=agent_params["learning_rate"],
-        gamma=agent_params["gamma"],
-        epsilon=agent_params["epsilon"],
-        epsilon_min=agent_params["epsilon_min"],
-        epsilon_decay=agent_params["epsilon_decay"]
+        n_actions=env.action_space.n,
+        alpha=CONFIG["alpha"],
+        gamma=CONFIG["gamma"],
+        epsilon=CONFIG["epsilon_start"],
+        epsilon_min=CONFIG["epsilon_min"],
+        epsilon_decay=CONFIG["epsilon_decay"],
+        optimistic_init=CONFIG["optimistic_init"],
     )
 
-    n_episodes   = train_params["episodes"]
-    log_interval = train_params["log_interval"]
-    save_path    = train_params["model_save_path"]
+    # ── MLflow setup ───────────────────────────────────────────────────────
+    if MLFLOW_AVAILABLE:
+        # Try DagsHub remote; fall back to local if not configured
+        try:
+            import dagshub
+            dagshub.init(
+                repo_name="hospital-bed-rl",
+                repo_owner=os.getenv("DAGSHUB_USERNAME", ""),
+                mlflow=True,
+            )
+        except Exception:
+            pass  # local MLflow is fine for training
+        mlflow.set_experiment(CONFIG["experiment_name"])
+        run = mlflow.start_run(run_name=CONFIG["run_name"])
+        mlflow.log_params(CONFIG)
 
-    episode_rewards = []
+    # ── Training loop ──────────────────────────────────────────────────────
+    all_rewards = []
+    best_mean_reward = float("-inf")
 
-    with mlflow.start_run(run_name="q_learning_v1"):
+    for episode in range(1, CONFIG["n_episodes"] + 1):
+        obs, _ = env.reset()
+        ep_reward = 0.0
+        done = False
 
-        # Log all hyperparameters at the start of the run
-        mlflow.log_params({
-            "icu_beds"       : env_params["icu_beds"],
-            "general_beds"   : env_params["general_beds"],
-            "learning_rate"  : agent_params["learning_rate"],
-            "gamma"          : agent_params["gamma"],
-            "epsilon_decay"  : agent_params["epsilon_decay"],
-            "episodes"       : n_episodes
-        })
+        while not done:
+            action = agent.select_action(obs)
+            next_obs, reward, terminated, truncated, info = env.step(action)
+            agent.update(obs, action, reward, next_obs, terminated or truncated)
+            obs = next_obs
+            ep_reward += reward
+            done = terminated or truncated
 
-        for episode in range(1, n_episodes + 1):
-            state, _ = env.reset()
-            total_reward = 0
-            done = False
+        agent.decay_epsilon()
+        all_rewards.append(ep_reward)
+        agent.episode_rewards.append(ep_reward)
 
-            while not done:
-                action = agent.choose_action(state)
-                next_state, reward, terminated, truncated, info = env.step(action)
-                done = terminated or truncated
+        # ── Periodic evaluation & logging ──────────────────────────────────
+        if episode % CONFIG["eval_every"] == 0:
+            avg_100 = float(np.mean(all_rewards[-100:]))
+            eval_stats = evaluate_agent(agent, env)
 
-                agent.update(state, action, reward, next_state, done)
-                state = next_state
-                total_reward += reward
+            print(
+                f"Episode {episode:4d}/{CONFIG['n_episodes']} | "
+                f"Avg100: {avg_100:7.2f} | "
+                f"Eval: {eval_stats['mean_reward']:7.2f}±{eval_stats['std_reward']:.1f} | "
+                f"ε={agent.epsilon:.3f} | "
+                f"States={eval_stats['states_visited']} | "
+                f"ICU={eval_stats['icu_pct']:.1f}% "
+                f"GEN={eval_stats['general_pct']:.1f}% "
+                f"REJ={eval_stats['reject_pct']:.1f}%"
+            )
 
-            episode_rewards.append(total_reward)
-
-            # Log metrics to MLflow every log_interval episodes
-            if episode % log_interval == 0:
-                avg_reward = np.mean(episode_rewards[-log_interval:])
-                print(
-                    f"Episode {episode}/{n_episodes} | "
-                    f"Avg Reward: {avg_reward:.2f} | "
-                    f"Epsilon: {agent.epsilon:.3f} | "
-                    f"Q-table size: {len(agent.q_table)}"
+            if MLFLOW_AVAILABLE:
+                mlflow.log_metrics(
+                    {
+                        "avg_reward_100": avg_100,
+                        "eval_mean_reward": eval_stats["mean_reward"],
+                        "epsilon": agent.epsilon,
+                        "states_visited": eval_stats["states_visited"],
+                        "icu_pct": eval_stats["icu_pct"],
+                        "general_pct": eval_stats["general_pct"],
+                        "reject_pct": eval_stats["reject_pct"],
+                    },
+                    step=episode,
                 )
 
-                mlflow.log_metrics({
-                    "avg_reward"   : avg_reward,
-                    "epsilon"      : agent.epsilon,
-                    "q_table_size" : len(agent.q_table),
-                    "episode"      : episode
-                }, step=episode)
+            # Save best model
+            if eval_stats["mean_reward"] > best_mean_reward:
+                best_mean_reward = eval_stats["mean_reward"]
+                agent.save("models/q_agent.pkl")
+                print(f"  ✓ New best model saved (reward={best_mean_reward:.2f})")
 
-        # Save the trained agent
-        agent.save(save_path)
+        elif episode % CONFIG["save_every"] == 0:
+            agent.save("models/q_agent.pkl")
 
-        # Log the model artifact so it appears in DagsHub's MLflow UI
-        mlflow.log_artifact(save_path)
+    # ── Final save & report ────────────────────────────────────────────────
+    agent.save("models/q_agent.pkl")
+    final_eval = evaluate_agent(agent, env, n_eval=50)
 
-        final_avg = np.mean(episode_rewards[-100:])
-        mlflow.log_metric("final_avg_reward_100ep", final_avg)
-        print(f"\nTraining complete. Final avg reward (last 100 ep): {final_avg:.2f}")
+    print("\n" + "=" * 60)
+    print("  Training Complete")
+    print(f"  Best eval reward  : {best_mean_reward:.2f}")
+    print(f"  Final eval reward : {final_eval['mean_reward']:.2f}")
+    print(f"  States in Q-table : {final_eval['states_visited']}")
+    print(f"  Final epsilon     : {agent.epsilon:.4f}")
+    print(f"  Action split      → ICU={final_eval['icu_pct']:.1f}% "
+          f"GEN={final_eval['general_pct']:.1f}% "
+          f"REJ={final_eval['reject_pct']:.1f}%")
+    print("=" * 60)
+
+    if MLFLOW_AVAILABLE:
+        mlflow.log_metrics(
+            {
+                "final_eval_reward": final_eval["mean_reward"],
+                "best_eval_reward": best_mean_reward,
+                "final_states_visited": final_eval["states_visited"],
+            }
+        )
+        mlflow.end_run()
+
+    return agent
+
 
 if __name__ == "__main__":
     train()
-    
